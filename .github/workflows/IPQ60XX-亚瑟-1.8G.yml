@@ -1,0 +1,80 @@
+name: 亚瑟 IPQ6010 1.8G 纯净精简固件
+
+# 触发：手动点 Run workflow
+on:
+  workflow_dispatch:
+
+env:
+  # 当前有效的 NSS 满血源码分支（老教程的 k6.12-nss 已失效）
+  REPO_URL: https://github.com/LiBwrt/openwrt-6.x.git
+  REPO_BRANCH: 25.12-nss
+  CONFIG_FILE: configs/IPQ60XX-亚瑟-1.8G-1G.config
+  GENERAL_CONFIG_FILE: configs/General.config
+  DIY_SCRIPT: scripts/Arthur-1.8G.sh
+  FIRMWARE_TAG: Arthur-1.8G
+  TZ: Asia/Shanghai
+
+jobs:
+  Build:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: 检出配置仓库
+      uses: actions/checkout@main
+
+    - name: 初始化环境
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo -E apt-get -y update
+        sudo -E apt-get -y install $(curl -fsSL is.gd/depends_ubuntu_2204)
+        sudo timedatectl set-timezone "$TZ"
+        df -hT
+
+    - name: 克隆 NSS 源码
+      run: |
+        sudo mkdir -p /mnt/openwrt
+        sudo chown -R $(id -u):$(id -g) /mnt/openwrt
+        git clone --depth 1 -b $REPO_BRANCH --single-branch $REPO_URL /mnt/openwrt
+        echo "OPENWRT_PATH=/mnt/openwrt" >> $GITHUB_ENV
+
+    - name: 安装 Feeds
+      run: |
+        cd $OPENWRT_PATH
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+
+    - name: 应用定制脚本（1G内存 + 1.8G）
+      run: |
+        chmod +x $GITHUB_WORKSPACE/$DIY_SCRIPT
+        cd $OPENWRT_PATH
+        $GITHUB_WORKSPACE/$DIY_SCRIPT
+
+    - name: 加载配置并下载依赖包
+      run: |
+        cat $GITHUB_WORKSPACE/$CONFIG_FILE $GITHUB_WORKSPACE/$GENERAL_CONFIG_FILE > $OPENWRT_PATH/.config
+        cd $OPENWRT_PATH
+        make defconfig
+        make download -j$(nproc)
+
+    - name: 编译固件
+      id: compile
+      run: |
+        cd $OPENWRT_PATH
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "status=success" >> $GITHUB_OUTPUT
+        echo "FILE_DATE=$(date +'%Y.%m.%d')" >> $GITHUB_ENV
+
+    - name: 整理并发布固件
+      if: steps.compile.outputs.status == 'success'
+      run: |
+        cd $OPENWRT_PATH/bin/targets/qualcommax/ipq60xx
+        cp $OPENWRT_PATH/.config ./config.buildinfo
+        echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
+    - uses: ncipollo/release-action@main
+      if: steps.compile.outputs.status == 'success'
+      with:
+        name: ${{ env.FIRMWARE_TAG }}-${{ env.FILE_DATE }}
+        allowUpdates: true
+        tag: ${{ env.FIRMWARE_TAG }}
+        token: ${{ secrets.GITHUB_TOKEN }}
+        artifacts: ${{ env.FIRMWARE_PATH }}/*
