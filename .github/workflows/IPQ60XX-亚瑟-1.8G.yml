@@ -1,0 +1,158 @@
+name: 亚瑟 IPQ6010 1.8G 纯净精简固件
+
+# 自包含版本：配置、定制脚本全部内联，无需再单独上传其他文件
+on:
+  workflow_dispatch:
+
+env:
+  REPO_URL: https://github.com/LiBwrt/openwrt-6.x.git
+  REPO_BRANCH: 25.12-nss
+  FIRMWARE_TAG: Arthur-1.8G
+  TZ: Asia/Shanghai
+
+jobs:
+  Build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@main
+
+      - name: 初始化环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -y update
+          sudo -E apt-get -y install $(curl -fsSL is.gd/depends_ubuntu_2204)
+          sudo timedatectl set-timezone "$TZ"
+          df -hT
+
+      - name: 克隆 NSS 源码
+        run: |
+          sudo mkdir -p /mnt/openwrt
+          sudo chown -R $(id -u):$(id -g) /mnt/openwrt
+          git clone --depth 1 -b $REPO_BRANCH --single-branch $REPO_URL /mnt/openwrt
+          echo "OPENWRT_PATH=/mnt/openwrt" >> $GITHUB_ENV
+
+      - name: 安装 Feeds
+        run: |
+          cd /mnt/openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 写入配置并应用 1G 与 1.8G 定制
+        run: |
+          cd /mnt/openwrt
+
+          echo "===== 写入主配置 ====="
+          cat > .config <<'CFGEOF'
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_ipq60xx=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_jdcloud_re-ss-01=y
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_8devices_mango-dvk=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_alfa-network_ap120c-ax=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_cambiumnetworks_xe3-4=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_link_nn6000-v1=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_linksys_mr7350=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_qihoo_360v6=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_redmi_ax5=n
+          CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_xiaomi_ax1800=n
+          CONFIG_ATH11K_MEM_PROFILE_1G=y
+          CONFIG_NSS_FIRMWARE_VERSION_11_4=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_luci-app-argon-config=y
+          CONFIG_PACKAGE_luci-app-cpufreq=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_nano=y
+          CFGEOF
+
+          echo "===== 写入精简通用配置 ====="
+          cat >> .config <<'GENEOF'
+          CONFIG_DEVEL=y
+          CONFIG_TARGET_OPTIONS=y
+          CONFIG_TARGET_OPTIMIZATION="-O3 -pipe -march=armv8-a+crypto+crc -mcpu=cortex-a53+crypto+crc -mtune=cortex-a53"
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_default-settings=y
+          CONFIG_PACKAGE_default-settings-chn=y
+          CONFIG_LUCI_LANG_zh_Hant=y
+          CONFIG_PACKAGE_kmod-usb2=y
+          CONFIG_PACKAGE_kmod-usb3=y
+          CONFIG_PACKAGE_zoneinfo-asia=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          GENEOF
+
+          echo "===== 应用 1G 内存与 1.8G 主频定制 ====="
+          DTS_DIR="target/linux/qualcommax/files/arch/arm64/boot/dts/qcom"
+          ATH_MK="package/kernel/mac80211/ath.mk"
+
+          if grep -q 'ipq6018-512m.dtsi' "$DTS_DIR/ipq6000-re-ss-01.dts"; then
+            sed -i 's/#include "ipq6018-512m.dtsi"/#include "ipq6018.dtsi"/' "$DTS_DIR/ipq6000-re-ss-01.dts"
+            echo "[OK] 设备树已切到 1G 内存档"
+          else
+            echo "[INFO] 未发现 512m 引用，跳过"
+          fi
+          sed -i 's/qcom,ath11k-fw-memory-mode = <0>/qcom,ath11k-fw-memory-mode = <1>/' "$DTS_DIR/ipq6000-re-ss-01.dts"
+
+          if [ -f "$ATH_MK" ]; then
+            sed -i '/config ATH11K_NSS_SUPPORT/,/help/{/select ATH11K_MEM_PROFILE_512M/d;}' "$ATH_MK"
+            echo "[OK] 已解除 NSS 对 512M 的强制绑定"
+          else
+            echo "[WARN] 未找到 ath.mk，请检查源码结构"
+          fi
+
+          if grep -q 'opp-1800000000' "$DTS_DIR/ipq6000-re-ss-01.dts"; then
+            echo "[OK] 检测到 1.8GHz OPP 档"
+          else
+            echo "[WARN] 未检测到 1.8GHz OPP 档，请检查源码"
+          fi
+
+          mkdir -p package/base-files/files/etc/uci-defaults
+          cat > package/base-files/files/etc/uci-defaults/99-arthur-cpufreq <<'UCIEOF'
+          #!/bin/sh
+          [ -e /etc/config/cpufreq ] || {
+              cat > /etc/config/cpufreq <<'CONF'
+          config cpufreq 'global'
+              option governor 'performance'
+          CONF
+          }
+          /etc/init.d/cpufreq enable >/dev/null 2>&1
+          /etc/init.d/cpufreq start  >/dev/null 2>&1
+          exit 0
+          UCIEOF
+          chmod +x package/base-files/files/etc/uci-defaults/99-arthur-cpufreq
+
+          sed -i 's/192.168.1.1/192.168.2.1/g' package/base-files/files/bin/config_generate
+          sed -i "s/hostname='OpenWrt'/hostname='JDCloud-Asher'/g" package/base-files/files/bin/config_generate
+
+          echo "===== 生成最终配置 ====="
+          make defconfig
+          echo "=== 关键配置核对 ==="
+          grep -E 'jdcloud_re-ss-01|ATH11K_MEM_PROFILE|NSS_FIRMWARE' .config | head
+          make download -j$(nproc)
+
+      - name: 编译固件
+        id: compile
+        run: |
+          cd /mnt/openwrt
+          make -j$(nproc) || make -j1 || make -j1 V=s
+          echo "status=success" >> $GITHUB_OUTPUT
+          echo "FILE_DATE=$(date +'%Y.%m.%d')" >> $GITHUB_ENV
+
+      - name: 整理并发布
+        if: steps.compile.outputs.status == 'success'
+        run: |
+          cd /mnt/openwrt/bin/targets/qualcommax/ipq60xx
+          cp /mnt/openwrt/.config ./config.buildinfo
+          echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
+      - uses: ncipollo/release-action@main
+        if: steps.compile.outputs.status == 'success'
+        with:
+          name: ${{ env.FIRMWARE_TAG }}-${{ env.FILE_DATE }}
+          allowUpdates: true
+          tag: ${{ env.FIRMWARE_TAG }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: ${{ env.FIRMWARE_PATH }}/*
